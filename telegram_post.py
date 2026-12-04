@@ -20,10 +20,14 @@ Media is attached as reliably as possible:
 """
 from io import BytesIO
 import os
+import time
 import requests
 import logging
 from urllib.parse import quote
 from PIL import Image, UnidentifiedImageError
+
+from config import DB_PATH
+from storage import Storage
 
 logger = logging.getLogger("news_bot.telegram")
 
@@ -96,7 +100,7 @@ def _build_footer(sources, source_links=None):
     return "\n\n📰 Sources: " + ", ".join(sorted(sources))
 
 
-def _send_message(text: str):
+def _send_message(text: str, disable_notification: bool = False):
     resp = requests.post(
         f"{BASE_URL}/sendMessage",
         json={
@@ -104,6 +108,7 @@ def _send_message(text: str):
             "text": text,
             "parse_mode": "Markdown",
             "disable_web_page_preview": True,
+            "disable_notification": disable_notification,
         },
         timeout=15,
     )
@@ -151,17 +156,24 @@ def _download_media(url: str, kind: str):
 
 
 def _upload_media(endpoint: str, media_field: str, data: bytes,
-                  content_type: str, caption: str):
+                  content_type: str, caption: str,
+                  disable_notification: bool = False):
     """Send media by uploading the raw bytes as multipart form-data."""
     ext = "mp4" if media_field == "video" else "jpg"
     files = {media_field: (f"{media_field}.{ext}", data, content_type)}
-    form = {"chat_id": CHANNEL_ID, "caption": caption, "parse_mode": "Markdown"}
+    form = {
+        "chat_id": CHANNEL_ID,
+        "caption": caption,
+        "parse_mode": "Markdown",
+        "disable_notification": disable_notification,
+    }
     resp = requests.post(f"{BASE_URL}/{endpoint}", data=form, files=files, timeout=120)
     resp.raise_for_status()
     return resp.json()
 
 
-def _send_media_by_url(endpoint: str, media_field: str, media_url: str, caption: str):
+def _send_media_by_url(endpoint: str, media_field: str, media_url: str,
+                       caption: str, disable_notification: bool = False):
     """Fallback: hand Telegram the URL and let it fetch the media itself."""
     resp = requests.post(
         f"{BASE_URL}/{endpoint}",
@@ -170,6 +182,7 @@ def _send_media_by_url(endpoint: str, media_field: str, media_url: str, caption:
             media_field: media_url,
             "caption": caption,
             "parse_mode": "Markdown",
+            "disable_notification": disable_notification,
         },
         timeout=30,
     )
@@ -177,14 +190,16 @@ def _send_media_by_url(endpoint: str, media_field: str, media_url: str, caption:
     return resp.json()
 
 
-def _try_send_media(endpoint: str, media_field: str, url: str, caption: str) -> bool:
+def _try_send_media(endpoint: str, media_field: str, url: str, caption: str,
+                    disable_notification: bool = False) -> bool:
     """Attempt one media send: upload the bytes first, then fall back to
     sending the URL. Returns True if either succeeded."""
     downloaded = _download_media(url, media_field)
     if downloaded is not None:
         data, content_type = downloaded
         try:
-            _upload_media(endpoint, media_field, data, content_type, caption)
+            _upload_media(endpoint, media_field, data, content_type, caption,
+                          disable_notification)
             return True
         except Exception as e:
             logger.warning("Uploading %s bytes failed (%s), trying send-by-URL", media_field, e)
@@ -194,7 +209,8 @@ def _try_send_media(endpoint: str, media_field: str, url: str, caption: str) -> 
         return False
 
     try:
-        _send_media_by_url(endpoint, media_field, url, caption)
+        _send_media_by_url(endpoint, media_field, url, caption,
+                           disable_notification)
         return True
     except Exception as e:
         logger.warning("Media send failed (%s via %s: %s), trying next fallback",
@@ -205,13 +221,24 @@ def _try_send_media(endpoint: str, media_field: str, url: str, caption: str) -> 
 def post_to_channel(text: str, sources: list, media_url: str = None,
                     media_type: str = None, fallback_image_url: str = None,
                     source_links: list[tuple[str, str]] | None = None,
-                    photo_verified: bool = False):
+                    photo_verified: bool = False,
+                    disable_notification: bool = False):
     """Post a story. Returns how it was ultimately sent: "video", "photo",
     or "text" (so callers can log accurate media stats). Raises only if even
     the plain-text send fails."""
     has_compact_source = "\n\n📰 [Source](" in text
     full_text = text if has_compact_source else text + _build_footer(sources, source_links)
     caption = full_text if len(full_text) <= CAPTION_LIMIT else text[:CAPTION_LIMIT - 3] + "..."
+    store = Storage(DB_PATH)
+    last_posted_at = store.get_last_telegram_post_at()
+    age_since_post = (time.time() - last_posted_at
+                      if last_posted_at is not None else None)
+    high_impact = "🔴 high impact" in text.casefold()
+    quiet_notification = (
+        disable_notification
+        or (not high_impact and age_since_post is not None
+            and 0 <= age_since_post < 10 * 60)
+    )
 
     # Ordered media attempts. A video is tried first, then a still image
     # (an explicit fallback, or the photo itself), so a video that can't be
@@ -228,14 +255,18 @@ def post_to_channel(text: str, sources: list, media_url: str = None,
         attempts.append(("sendPhoto", "photo", fallback_image_url))
 
     for endpoint, media_field, url in attempts:
-        if _try_send_media(endpoint, media_field, url, caption):
+        if _try_send_media(endpoint, media_field, url, caption,
+                           quiet_notification):
+            store.record_telegram_post_at()
             # If we had to truncate the caption, send the full text as a follow-up
             if len(full_text) > CAPTION_LIMIT:
-                _send_message(full_text)
+                _send_message(full_text, quiet_notification)
+                store.record_telegram_post_at()
             return media_field  # "video" or "photo"
 
     try:
-        _send_message(full_text)
+        _send_message(full_text, quiet_notification)
+        store.record_telegram_post_at()
         return "text"
     except Exception as e:
         logger.error("Telegram post failed: %s", e)

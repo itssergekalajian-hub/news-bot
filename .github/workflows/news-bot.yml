@@ -2,20 +2,14 @@ name: News Bot Run
 
 on:
   schedule:
-    # Every 5 minutes (GitHub Actions' minimum interval). Combined with a
-    # small MAX_POSTS_PER_RUN (see config.py), this makes the channel read
-    # like a natural, steadily-updating feed: news shows up within a few
-    # minutes of breaking and trickles out, instead of a big batch every half
-    # hour. This is only affordable because the repo is PUBLIC - public repos
-    # get unlimited free Actions minutes. If this repo is ever made private
-    # again, this interval MUST be widened (a metered private repo running
-    # every 5 min = ~26,000 min/month, which blows the ~2000/month Free quota
-    # in a couple of days and then halts ALL runs). GitHub's scheduler is
-    # best-effort, so runs can still lag a few minutes during high load.
-    - cron: "*/5 * * * *"
+    # Every 10 minutes, staggered away from the hourly :00 queue peak.
+    # Combined with a small MAX_POSTS_PER_RUN (see config.py), this produces
+    # a steady feed rather than a large batch. The GitHub scheduler is
+    # best-effort, so runs can still lag during high load.
+    - cron: "3,13,23,33,43,53 * * * *"
   workflow_dispatch: {}   # lets you trigger a run manually from the Actions tab
 
-# Prevent overlapping runs if one takes longer than 5 minutes
+# Prevent overlapping runs if one takes longer than the 10-minute cadence.
 concurrency:
   group: news-bot-run
   cancel-in-progress: false

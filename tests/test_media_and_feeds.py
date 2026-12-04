@@ -1,10 +1,10 @@
 import io
+import importlib
 import os
 import sqlite3
 import tempfile
 import time
 import unittest
-import threading
 from types import SimpleNamespace
 from unittest import mock
 
@@ -43,6 +43,82 @@ def _http_response(status, payload):
 
 
 class FeedAndMediaTests(unittest.TestCase):
+    def test_default_run_limit_is_two(self):
+        previous = os.environ.pop("MAX_POSTS_PER_RUN", None)
+        try:
+            importlib.reload(config)
+            self.assertEqual(config.MAX_POSTS_PER_RUN, 2)
+            self.assertEqual(config.MIN_SECONDS_BETWEEN_POSTS, 60)
+            self.assertEqual(config.MAX_STORY_AGE_MINUTES, 25)
+            self.assertEqual(config.CLUSTER_WINDOW_MINUTES, 40)
+        finally:
+            if previous is not None:
+                os.environ["MAX_POSTS_PER_RUN"] = previous
+            importlib.reload(config)
+
+    def test_story_freshness_cutoff_rejects_two_hour_old_cluster(self):
+        now = 1_800_000_000.0
+        fresh = {
+            "members": [{
+                "published": now - 25 * 60,
+                "has_timestamp": True,
+            }],
+        }
+        stale = {
+            "members": [{
+                "published": now - 120 * 60,
+                "has_timestamp": True,
+            }],
+        }
+        undated = {
+            "members": [{"published": now, "has_timestamp": False}],
+        }
+        self.assertTrue(main._cluster_is_fresh(fresh, now, 25))
+        self.assertFalse(main._cluster_is_fresh(stale, now, 25))
+        self.assertFalse(main._cluster_is_fresh(undated, now, 25))
+
+    def test_recent_post_suppresses_notification_except_for_high_impact(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            db_path = os.path.join(workdir, "posted.db")
+            store = Storage(db_path)
+            store.record_telegram_post_at(time.time() - 5 * 60)
+            with (
+                mock.patch.object(telegram_post, "DB_PATH", db_path),
+                mock.patch.object(telegram_post, "_send_message",
+                                  return_value={"ok": True}) as send_message,
+            ):
+                telegram_post.post_to_channel("A fresh story", sources=[])
+                self.assertTrue(send_message.call_args.args[1])
+
+                telegram_post.post_to_channel(
+                    "🔴 HIGH IMPACT\nA major story", sources=[])
+                self.assertFalse(send_message.call_args.args[1])
+
+    def test_undated_rss_items_have_no_fabricated_publication_time(self):
+        self.assertIsNone(fetcher._parse_published(SimpleNamespace()))
+        parsed_feed = SimpleNamespace(
+            bozo=False,
+            entries=[SimpleNamespace(
+                title="Undated story", link="https://news.test/undated")],
+        )
+        with (
+            mock.patch.object(fetcher, "SOURCES", [{
+                "name": "Undated", "url": "https://feed.test/rss",
+                "lean": "wire",
+            }]),
+            mock.patch.object(fetcher.FEED_SESSION, "get",
+                              return_value=FakeFeedResponse(b"<rss/>")),
+            mock.patch.object(fetcher.feedparser, "parse",
+                              return_value=parsed_feed),
+            mock.patch.object(fetcher, "_extract_rss_media",
+                              return_value=(None, None, [])),
+            mock.patch.object(fetcher, "fetch_all_telegram_entries",
+                              return_value=[]),
+        ):
+            entries = fetcher.fetch_all_entries()
+        self.assertEqual(entries[0]["published"], 0)
+        self.assertFalse(entries[0]["has_timestamp"])
+
     def test_feed_fetch_sanitizes_ampersands_and_keeps_bozo_entries(self):
         raw = b"<rss><channel><item><title>Oil & gas</title></item></channel></rss>"
         sanitized = fetcher._sanitize_feed_xml(raw)
@@ -298,28 +374,77 @@ class FeedAndMediaTests(unittest.TestCase):
 
         self.assertEqual(result, ("formatted post", None))
 
-    def test_selected_story_enrichment_runs_with_four_workers(self):
-        active = 0
-        max_active = 0
-        lock = threading.Lock()
+    def test_stories_are_enriched_and_posted_sequentially_with_spacing(self):
+        now = time.time()
+        clusters = [
+            {
+                "title": f"Breaking story {index}",
+                "members": [{
+                    "published": now - 30,
+                    "has_timestamp": True,
+                    "source": "Wire",
+                    "link": f"https://news.test/{index}",
+                }],
+                "sources": {"Wire"},
+                "leans": {"top_wire"},
+                "cluster_key": f"cluster-{index}",
+            }
+            for index in (1, 2)
+        ]
+        events = []
+
+        class FakeStore:
+            def get_last_run_at(self):
+                return None
+
+            def record_run_at(self, _timestamp):
+                return None
+
+            def has_seen_entry(self, _entry_id):
+                return True
+
+            def get_recent_entries(self, _window):
+                return []
+
+            def get_recent_posted_titles(self, _limit):
+                return []
+
+            def is_posted(self, _key):
+                return False
+
+            def is_recent_headline_duplicate(self, _title, _recent):
+                return False
+
+            def is_evaluated(self, _key):
+                return True
+
+            def mark_posted(self, *_args, **_kwargs):
+                return None
 
         def enrich(cluster):
-            nonlocal active, max_active
-            with lock:
-                active += 1
-                max_active = max(max_active, active)
-            time.sleep(0.03)
-            with lock:
-                active -= 1
-            return cluster["title"]
+            events.append(f"enrich-{cluster['title']}")
+            return "summary", None, (None, None, None)
 
-        clusters = [{"title": str(i)} for i in range(8)]
-        with mock.patch.object(main, "_enrich_cluster", side_effect=enrich):
-            results = main._enrich_clusters(clusters)
+        def post(_text, **_kwargs):
+            events.append(f"post-{_kwargs['source_links'][0][1].rsplit('/', 1)[-1]}")
+            return "text"
 
-        self.assertEqual(results, [cluster["title"] for cluster in clusters])
-        self.assertGreater(max_active, 1)
-        self.assertLessEqual(max_active, 4)
+        with (
+            mock.patch.object(main, "fetch_all_entries", return_value=[]),
+            mock.patch.object(main, "cluster_entries", return_value=clusters),
+            mock.patch.object(main, "is_confirmed", return_value=True),
+            mock.patch.object(main, "topic_bucket", return_value="top"),
+            mock.patch.object(main, "_enrich_cluster", side_effect=enrich),
+            mock.patch.object(main, "post_to_channel", side_effect=post),
+            mock.patch.object(main.time, "sleep",
+                              side_effect=lambda _seconds: events.append("sleep")),
+        ):
+            main.run_once(FakeStore())
+
+        self.assertEqual(events, [
+            "enrich-Breaking story 1", "post-1",
+            "enrich-Breaking story 2", "sleep", "post-2",
+        ])
 
     def test_storage_migrates_and_persists_publisher_url(self):
         with tempfile.TemporaryDirectory() as workdir:

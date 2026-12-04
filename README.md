@@ -253,7 +253,7 @@ repository secret**. Add these three:
 
 ## 5. That's it — it's already running
 
-The workflow at `.github/workflows/news-bot.yml` runs every 5 minutes
+The workflow at `.github/workflows/news-bot.yml` runs every 10 minutes
 automatically once it's on the `main` branch. No further setup. It posts
 only a few stories per run (`MAX_POSTS_PER_RUN` in `config.py`), so the
 channel updates like a natural, steady feed — news appears within a few
@@ -721,7 +721,12 @@ Edit `config.py`:
 - `TITLE_SIMILARITY_THRESHOLD` — how strictly headlines must match to be
   treated as the same event (0-1, default 0.55).
 - `CLUSTER_WINDOW_MINUTES` — how far back to look when matching related
-  headlines (default 180).
+  headlines (default 40).
+- `MAX_POSTS_PER_RUN` — maximum news stories sent per scheduled run (default 2).
+- `MIN_SECONDS_BETWEEN_POSTS` — pause between separate posts in one run
+  (default 60).
+- `MAX_STORY_AGE_MINUTES` — maximum age of a verified story timestamp before
+  it is discarded (default 25 minutes).
 
 To change how often it runs, edit the `cron` line in
 `.github/workflows/news-bot.yml` (standard cron syntax). Note: GitHub's

@@ -20,9 +20,12 @@ import json
 import logging
 import re
 import sys
-from concurrent.futures import ThreadPoolExecutor
+import time
 
-from config import DB_PATH, CLUSTER_WINDOW_MINUTES, MAX_POSTS_PER_RUN
+from config import (
+    DB_PATH, CLUSTER_WINDOW_MINUTES, MAX_POSTS_PER_RUN,
+    MAX_STORY_AGE_MINUTES, MIN_SECONDS_BETWEEN_POSTS,
+)
 from storage import Storage, normalize_headline
 from fetcher import fetch_all_entries, resolve_cluster_article_links
 from cluster import (
@@ -85,21 +88,40 @@ def _enrich_cluster(cluster: dict):
     return summary, verified_photo, media
 
 
-def _enrich_clusters(clusters: list[dict]):
-    """Enrich a selected batch concurrently while keeping SQLite work serial."""
-    with ThreadPoolExecutor(max_workers=4) as executor:
-        futures = [executor.submit(_enrich_cluster, cluster)
-                   for cluster in clusters]
-        results = []
-        for cluster, future in zip(clusters, futures):
-            try:
-                results.append(future.result())
-            except Exception as exc:
-                results.append(exc)
-        return results
+def _cluster_age_minutes(cluster: dict, now: float) -> float | None:
+    timestamps = [
+        float(member["published"])
+        for member in cluster.get("members", [])
+        if member.get("has_timestamp")
+        and isinstance(member.get("published"), (int, float))
+        and member["published"] > 0
+    ]
+    if not timestamps:
+        return None
+    return (now - max(timestamps)) / 60
+
+
+def _cluster_is_fresh(cluster: dict, now: float,
+                      max_age_minutes: int = MAX_STORY_AGE_MINUTES) -> bool:
+    age = _cluster_age_minutes(cluster, now)
+    return age is not None and 0 <= age <= max_age_minutes
 
 
 def run_once(store: Storage):
+    run_started_at = time.time()
+    previous_run_at = store.get_last_run_at()
+    catch_up_run = (
+        previous_run_at is not None
+        and run_started_at - previous_run_at > 30 * 60
+    )
+    store.record_run_at(run_started_at)
+    max_posts_this_run = min(MAX_POSTS_PER_RUN, 1) if catch_up_run else MAX_POSTS_PER_RUN
+    max_age_minutes = 20 if catch_up_run else MAX_STORY_AGE_MINUTES
+    if catch_up_run:
+        logger.info(
+            "Delayed scheduled run detected; limiting to one story no older "
+            "than %d minutes", max_age_minutes)
+
     new_entries = fetch_all_entries()
     logger.info("Fetched %d entries from sources", len(new_entries))
 
@@ -112,6 +134,7 @@ def run_once(store: Storage):
                 media_url=e.get("media_url"), media_type=e.get("media_type"),
                 photo_candidates=e.get("photo_candidates"),
                 publisher_url=e.get("publisher_url", ""),
+                has_timestamp=e.get("has_timestamp", False),
             )
             new_count += 1
     logger.info("%d new entries stored", new_count)
@@ -124,12 +147,27 @@ def run_once(store: Storage):
             "media_url": r[7], "media_type": r[8],
             "photo_candidates": json.loads(r[9] or "[]"),
             "publisher_url": r[10] if len(r) > 10 else "",
+            "has_timestamp": bool(r[11]) if len(r) > 11 else False,
         }
         for r in recent_rows
     ]
 
     clusters = cluster_entries(recent_entries)
     logger.info("Formed %d clusters from %d recent entries", len(clusters), len(recent_entries))
+    freshness_now = time.time()
+    fresh_clusters = []
+    for cluster in clusters:
+        age = _cluster_age_minutes(cluster, freshness_now)
+        if age is None or age < 0 or age > max_age_minutes:
+            # Entries were inserted into seen_entries above, so stale feed
+            # items are consumed without entering the posting/classification queue.
+            continue
+        fresh_clusters.append(cluster)
+    if len(fresh_clusters) != len(clusters):
+        logger.debug(
+            "Discarded %d stale or undated clusters",
+            len(clusters) - len(fresh_clusters))
+    clusters = fresh_clusters
 
     recent_posted_titles = store.get_recent_posted_titles(40)
 
@@ -195,7 +233,7 @@ def run_once(store: Storage):
 
     def try_summarize_and_post(cluster, allow_split_retry=True, enriched=None):
         nonlocal posted_this_run, posted_with_media_count
-        if posted_this_run >= MAX_POSTS_PER_RUN:
+        if posted_this_run >= max_posts_this_run:
             return  # cap reached - remaining candidates stay cached as
                      # relevant and get picked up on the next run instead
         try:
@@ -266,6 +304,8 @@ def run_once(store: Storage):
                     [m["link"] for m in cluster["members"][:3]],
                 )
 
+            if posted_this_run:
+                time.sleep(MIN_SECONDS_BETWEEN_POSTS)
             sent_as = post_to_channel(
                 summary,
                 sources=list(cluster["sources"]),
@@ -299,24 +339,20 @@ def run_once(store: Storage):
     # slot - that starvation is why finance and US/EU politics were rarely
     # showing up. Anything past the per-run cap stays cached for the next run.
     ordered_ready = _diversify_by_topic(ready_to_post)
-    batch_size = max(1, MAX_POSTS_PER_RUN)
-    for offset in range(0, len(ordered_ready), batch_size):
-        if posted_this_run >= MAX_POSTS_PER_RUN:
+    for cluster in ordered_ready:
+        if posted_this_run >= max_posts_this_run:
             logger.info(
-                "Reached MAX_POSTS_PER_RUN (%d) - remaining candidates will be picked up next run.",
-                MAX_POSTS_PER_RUN,
+                "Reached per-run post cap (%d) - remaining candidates will "
+                "be picked up on later scheduled runs.", max_posts_this_run,
             )
             break
-        batch = ordered_ready[offset:offset + batch_size]
-        enrichments = _enrich_clusters(batch)
-        for cluster, enrichment in zip(batch, enrichments):
-            if posted_this_run >= MAX_POSTS_PER_RUN:
-                break
-            if isinstance(enrichment, Exception):
-                logger.error("Failed to enrich cluster '%s': %s",
-                             cluster["title"][:80], enrichment)
-                continue
-            try_summarize_and_post(cluster, enriched=enrichment)
+        try:
+            enrichment = _enrich_cluster(cluster)
+        except Exception as exc:
+            logger.error("Failed to enrich cluster '%s': %s",
+                         cluster["title"][:80], exc)
+            continue
+        try_summarize_and_post(cluster, enriched=enrichment)
 
     logger.info(
         "Run complete. Posted %d new stories (%d with media, %d text-only).",

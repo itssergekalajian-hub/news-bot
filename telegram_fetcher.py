@@ -11,7 +11,6 @@ Actions logs for warnings if a channel stops appearing.
 import hashlib
 import logging
 import re
-import time
 
 import requests
 from bs4 import BeautifulSoup
@@ -116,12 +115,14 @@ def _fetch_channel(name: str, username: str, lean: str):
         title = text[:200]
 
         time_el = msg.select_one("time.time")
-        published = time.time()
+        published = 0.0
+        has_timestamp = False
         if time_el and time_el.get("datetime"):
             try:
                 from datetime import datetime
                 dt = datetime.fromisoformat(time_el["datetime"].replace("Z", "+00:00"))
                 published = dt.timestamp()
+                has_timestamp = True
             except Exception:
                 pass
 
@@ -134,6 +135,7 @@ def _fetch_channel(name: str, username: str, lean: str):
             "source": name,
             "lean": lean,
             "published": published,
+            "has_timestamp": has_timestamp,
             "media_url": media_url,
             "media_type": media_type,
             "photo_candidates": (

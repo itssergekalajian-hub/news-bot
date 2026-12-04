@@ -4,7 +4,7 @@ Fetches entries from all configured RSS sources.
 import base64
 import hashlib
 import re
-import time
+import calendar
 import logging
 from urllib.parse import urljoin, urlsplit
 
@@ -199,12 +199,12 @@ def _entry_id(source_name: str, link: str, title: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def _parse_published(entry) -> float:
+def _parse_published(entry) -> float | None:
     for field in ("published_parsed", "updated_parsed"):
         val = getattr(entry, field, None)
         if val:
-            return time.mktime(val)
-    return time.time()
+            return float(calendar.timegm(val))
+    return None
 
 
 def _looks_like_video(url: str, mime: str = "") -> bool:
@@ -436,13 +436,15 @@ def fetch_all_entries():
                 publisher_url = ""
                 if hasattr(source, "get"):
                     publisher_url = source.get("href") or source.get("url") or ""
+                published = _parse_published(entry)
                 all_entries.append({
                     "entry_id": _entry_id(src["name"], link, title),
                     "title": title,
                     "link": link,
                     "source": src["name"],
                     "lean": src["lean"],
-                    "published": _parse_published(entry),
+                    "published": published if published is not None else 0,
+                    "has_timestamp": published is not None,
                     "media_url": media_url,
                     "media_type": media_type,
                     "photo_candidates": photo_candidates,

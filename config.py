@@ -265,11 +265,14 @@ NEAR_DUP_THRESHOLD = 0.4
 # that's exhausted, summaries fail and stories defer to the next day. If you
 # want substantially more throughput, raise that quota (a paid Gemini key),
 # not just this number.
-MAX_POSTS_PER_RUN = 10
+MAX_POSTS_PER_RUN = int(os.getenv("MAX_POSTS_PER_RUN", "2"))
+MIN_SECONDS_BETWEEN_POSTS = int(
+    os.getenv("MIN_SECONDS_BETWEEN_POSTS", "60"))
 
 # How far back to look when clustering (minutes) - stories older than this
 # window are considered separate news cycles even if titles are similar
-CLUSTER_WINDOW_MINUTES = 180
+CLUSTER_WINDOW_MINUTES = int(os.getenv("CLUSTER_WINDOW_MINUTES", "40"))
+MAX_STORY_AGE_MINUTES = int(os.getenv("MAX_STORY_AGE_MINUTES", "25"))
 
 # Storage
 DB_PATH = "posted_stories.db"

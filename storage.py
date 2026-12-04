@@ -90,7 +90,8 @@ class Storage:
                     media_url TEXT,
                     media_type TEXT,
                     photo_candidates TEXT NOT NULL DEFAULT '[]',
-                    publisher_url TEXT NOT NULL DEFAULT ''
+                    publisher_url TEXT NOT NULL DEFAULT '',
+                    has_timestamp INTEGER NOT NULL DEFAULT 0
                 )
             """)
             entry_cols = [row[1] for row in conn.execute("PRAGMA table_info(seen_entries)").fetchall()]
@@ -106,11 +107,23 @@ class Storage:
                 conn.execute(
                     "ALTER TABLE seen_entries ADD COLUMN publisher_url TEXT NOT NULL DEFAULT ''"
                 )
+            if "has_timestamp" not in entry_cols:
+                # Legacy timestamps may have been synthetic for undated RSS.
+                conn.execute(
+                    "ALTER TABLE seen_entries ADD COLUMN has_timestamp INTEGER "
+                    "NOT NULL DEFAULT 0"
+                )
 
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS sports_posted (
                     sports_key TEXT PRIMARY KEY,
                     posted_at REAL NOT NULL
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS bot_state (
+                    state_key TEXT PRIMARY KEY,
+                    state_value REAL NOT NULL
                 )
             """)
 
@@ -123,16 +136,17 @@ class Storage:
 
     def add_entry(self, entry_id, title, link, source, lean, published, cluster_key,
                   media_url=None, media_type=None, photo_candidates=None,
-                  publisher_url=""):
+                  publisher_url="", has_timestamp=False):
         with self._conn() as conn:
             conn.execute(
                 """INSERT OR IGNORE INTO seen_entries
                    (entry_id, title, link, source, lean, published, cluster_key,
-                    media_url, media_type, photo_candidates, publisher_url)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    media_url, media_type, photo_candidates, publisher_url,
+                    has_timestamp)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (entry_id, title, link, source, lean, published, cluster_key,
                  media_url, media_type, json.dumps(photo_candidates or []),
-                 publisher_url),
+                 publisher_url, int(bool(has_timestamp))),
             )
 
     def get_recent_entries(self, window_minutes: int):
@@ -140,7 +154,8 @@ class Storage:
         with self._conn() as conn:
             rows = conn.execute(
                 """SELECT entry_id, title, link, source, lean, published, cluster_key,
-                          media_url, media_type, photo_candidates, publisher_url
+                          media_url, media_type, photo_candidates, publisher_url,
+                          has_timestamp
                    FROM seen_entries WHERE published >= ?""",
                 (cutoff,),
             ).fetchall()
@@ -221,6 +236,37 @@ class Storage:
                 "INSERT OR IGNORE INTO sports_posted (sports_key, posted_at) VALUES (?, ?)",
                 (sports_key, time.time()),
             )
+
+    def get_state_timestamp(self, state_key: str) -> float | None:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT state_value FROM bot_state WHERE state_key = ?",
+                (state_key,),
+            ).fetchone()
+        return float(row[0]) if row else None
+
+    def set_state_timestamp(self, state_key: str, timestamp: float | None = None):
+        value = time.time() if timestamp is None else float(timestamp)
+        with self._conn() as conn:
+            conn.execute(
+                """INSERT INTO bot_state (state_key, state_value)
+                   VALUES (?, ?)
+                   ON CONFLICT(state_key) DO UPDATE
+                   SET state_value = excluded.state_value""",
+                (state_key, value),
+            )
+
+    def get_last_run_at(self) -> float | None:
+        return self.get_state_timestamp("last_run_at")
+
+    def record_run_at(self, timestamp: float | None = None):
+        self.set_state_timestamp("last_run_at", timestamp)
+
+    def get_last_telegram_post_at(self) -> float | None:
+        return self.get_state_timestamp("last_telegram_post_at")
+
+    def record_telegram_post_at(self, timestamp: float | None = None):
+        self.set_state_timestamp("last_telegram_post_at", timestamp)
 
     def prune(self, seen_days=7, posted_days=90, evaluated_days=30, sports_days=90):
         """Delete old rows and VACUUM so the committed SQLite file stops
