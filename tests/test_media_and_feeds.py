@@ -43,39 +43,103 @@ def _http_response(status, payload):
 
 
 class FeedAndMediaTests(unittest.TestCase):
-    def test_default_run_limit_is_two(self):
-        previous = os.environ.pop("MAX_POSTS_PER_RUN", None)
+    def test_default_run_limit_and_spacing(self):
+        variables = (
+            "MAX_POSTS_PER_RUN", "MIN_SECONDS_BETWEEN_POSTS",
+            "CLUSTER_WINDOW_MINUTES", "MAX_STORY_AGE_MINUTES",
+        )
+        previous = {key: os.environ.pop(key, None) for key in variables}
         try:
             importlib.reload(config)
-            self.assertEqual(config.MAX_POSTS_PER_RUN, 2)
-            self.assertEqual(config.MIN_SECONDS_BETWEEN_POSTS, 60)
-            self.assertEqual(config.MAX_STORY_AGE_MINUTES, 25)
-            self.assertEqual(config.CLUSTER_WINDOW_MINUTES, 40)
+            self.assertEqual(config.MAX_POSTS_PER_RUN, 4)
+            self.assertEqual(config.MIN_SECONDS_BETWEEN_POSTS, 300)
+            self.assertEqual(config.MAX_STORY_AGE_MINUTES, 120)
+            self.assertEqual(config.CLUSTER_WINDOW_MINUTES, 240)
         finally:
-            if previous is not None:
-                os.environ["MAX_POSTS_PER_RUN"] = previous
+            for key, value in previous.items():
+                if value is not None:
+                    os.environ[key] = value
             importlib.reload(config)
 
-    def test_story_freshness_cutoff_rejects_two_hour_old_cluster(self):
+    def test_dynamic_gap_lookback_expands_and_caps_at_eight_hours(self):
+        run_started_at = 1_800_000_000.0
+        self.assertEqual(
+            main._effective_max_age_minutes(run_started_at, None), 120)
+        self.assertEqual(
+            main._effective_max_age_minutes(
+                run_started_at, run_started_at - 4 * 60 * 60),
+            270,
+        )
+        self.assertEqual(
+            main._effective_max_age_minutes(
+                run_started_at, run_started_at - 10 * 60 * 60),
+            480,
+        )
+
+    def test_delayed_run_uses_dynamic_lookback_window(self):
+        class FakeStore:
+            lookback = None
+
+            def get_last_run_at(self):
+                return time.time() - 4 * 60 * 60
+
+            def record_run_at(self, _timestamp):
+                return None
+
+            def has_seen_entry(self, _entry_id):
+                return True
+
+            def get_recent_entries(self, window):
+                self.lookback = window
+                return []
+
+            def get_recent_posted_titles(self, _limit):
+                return []
+
+        store = FakeStore()
+        fixed_now = 1_800_000_000.0
+        with (
+            mock.patch.object(main.time, "time", return_value=fixed_now),
+            mock.patch.object(main, "fetch_all_entries", return_value=[]),
+            mock.patch.object(main, "cluster_entries", return_value=[]),
+        ):
+            main.run_once(store)
+        self.assertEqual(store.lookback, 270)
+
+    def test_word_boundaries_prevent_false_category_matches(self):
+        tech_story = {
+            "title": "Megaspeed unveils a new processor",
+            "members": [],
+            "leans": {"tech_wire"},
+        }
+        energy_story = {
+            "title": "Oil prices rise after pipeline disruption",
+            "members": [],
+            "leans": {"wire"},
+        }
+        self.assertEqual(summarize._category_badge(tech_story), "💻 TECHNOLOGY")
+        self.assertEqual(summarize._category_badge(energy_story), "⚡ ENERGY")
+
+    def test_story_freshness_cutoff_uses_two_hour_default(self):
         now = 1_800_000_000.0
         fresh = {
             "members": [{
-                "published": now - 25 * 60,
+                "published": now - 120 * 60,
                 "has_timestamp": True,
             }],
         }
         stale = {
             "members": [{
-                "published": now - 120 * 60,
+                "published": now - 121 * 60,
                 "has_timestamp": True,
             }],
         }
         undated = {
             "members": [{"published": now, "has_timestamp": False}],
         }
-        self.assertTrue(main._cluster_is_fresh(fresh, now, 25))
-        self.assertFalse(main._cluster_is_fresh(stale, now, 25))
-        self.assertFalse(main._cluster_is_fresh(undated, now, 25))
+        self.assertTrue(main._cluster_is_fresh(fresh, now, 120))
+        self.assertFalse(main._cluster_is_fresh(stale, now, 120))
+        self.assertFalse(main._cluster_is_fresh(undated, now, 120))
 
     def test_recent_post_suppresses_notification_except_for_high_impact(self):
         with tempfile.TemporaryDirectory() as workdir:
@@ -394,6 +458,8 @@ class FeedAndMediaTests(unittest.TestCase):
         events = []
 
         class FakeStore:
+            last_posted_at = None
+
             def get_last_run_at(self):
                 return None
 
@@ -408,6 +474,9 @@ class FeedAndMediaTests(unittest.TestCase):
 
             def get_recent_posted_titles(self, _limit):
                 return []
+
+            def get_last_telegram_post_at(self):
+                return self.last_posted_at
 
             def is_posted(self, _key):
                 return False
@@ -427,8 +496,11 @@ class FeedAndMediaTests(unittest.TestCase):
 
         def post(_text, **_kwargs):
             events.append(f"post-{_kwargs['source_links'][0][1].rsplit('/', 1)[-1]}")
+            store.last_posted_at = time.time()
             return "text"
 
+        store = FakeStore()
+        sleep_durations = []
         with (
             mock.patch.object(main, "fetch_all_entries", return_value=[]),
             mock.patch.object(main, "cluster_entries", return_value=clusters),
@@ -437,14 +509,28 @@ class FeedAndMediaTests(unittest.TestCase):
             mock.patch.object(main, "_enrich_cluster", side_effect=enrich),
             mock.patch.object(main, "post_to_channel", side_effect=post),
             mock.patch.object(main.time, "sleep",
-                              side_effect=lambda _seconds: events.append("sleep")),
+                              side_effect=lambda seconds: (
+                                  events.append("sleep"),
+                                  sleep_durations.append(seconds))),
         ):
-            main.run_once(FakeStore())
+            main.run_once(store)
 
         self.assertEqual(events, [
             "enrich-Breaking story 1", "post-1",
             "enrich-Breaking story 2", "sleep", "post-2",
         ])
+        self.assertEqual(len(sleep_durations), 1)
+        self.assertAlmostEqual(
+            sleep_durations[0], 300, delta=0.1)
+
+    def test_post_spacing_enforces_five_minutes_across_runs(self):
+        fixed_now = 1_800_000_000.0
+        store = SimpleNamespace(
+            get_last_telegram_post_at=lambda: fixed_now - 1)
+        with mock.patch.object(main.time, "time", return_value=fixed_now), \
+                mock.patch.object(main.time, "sleep") as sleep:
+            main._wait_for_post_spacing(store)
+        sleep.assert_called_once_with(299)
 
     def test_storage_migrates_and_persists_publisher_url(self):
         with tempfile.TemporaryDirectory() as workdir:

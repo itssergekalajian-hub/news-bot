@@ -2,14 +2,12 @@ name: News Bot Run
 
 on:
   schedule:
-    # Every 10 minutes, staggered away from the hourly :00 queue peak.
-    # Combined with a small MAX_POSTS_PER_RUN (see config.py), this produces
-    # a steady feed rather than a large batch. The GitHub scheduler is
-    # best-effort, so runs can still lag during high load.
-    - cron: "3,13,23,33,43,53 * * * *"
+    # Twice an hour, away from the hourly :00 queue peak.
+    # The GitHub scheduler is best-effort, so runs can still lag during high load.
+    - cron: "17,47 * * * *"
   workflow_dispatch: {}   # lets you trigger a run manually from the Actions tab
 
-# Prevent overlapping runs if one takes longer than the 10-minute cadence.
+# Prevent overlapping scheduled or manually triggered runs.
 concurrency:
   group: news-bot-run
   cancel-in-progress: false
@@ -20,6 +18,7 @@ permissions:
 jobs:
   run-bot:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repo
         uses: actions/checkout@v5
@@ -54,20 +53,14 @@ jobs:
             exit 0
           fi
           git commit -m "Update dedup DB [skip ci]"
-          # Push with retry. main can move between checkout and push (a
-          # frequent run overlapping, or a human merging a PR), which used to
-          # reject the push and mark the whole run failed even though the news
-          # posted fine. On rejection, merge the remote in - keeping any real
-          # code changes but letting THIS run's dedup DB win on conflict (it's
-          # a cache; the newest snapshot is the right one) - then retry.
+          # Rebase the DB snapshot over any concurrent workflow commit before
+          # pushing so Actions can safely persist its deduplication state.
           for attempt in 1 2 3 4 5; do
-            if git push; then
+            if git pull --rebase -X ours origin main && git push; then
               echo "Pushed dedup DB."
               exit 0
             fi
             echo "Push rejected (attempt $attempt); syncing with remote and retrying..."
-            git fetch origin main
-            git merge -X ours --no-edit origin/main || true
           done
           echo "Could not push dedup DB after several attempts." >&2
           exit 1

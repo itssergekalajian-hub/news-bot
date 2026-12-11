@@ -242,37 +242,17 @@ TITLE_SIMILARITY_THRESHOLD = 0.5
 # titles; overly similar headlines are treated as follow-up duplicates.
 NEAR_DUP_THRESHOLD = 0.4
 
-# Caps how many posts a single run can send. Kept small on purpose: the
-# workflow runs every 5 minutes (see .github/workflows/news-bot.yml), so
-# posting just a few stories per frequent run makes the channel read like a
-# natural, steadily-updating feed instead of dumping a big batch at once.
-# Anything over the cap isn't lost - it stays cached as "relevant" and is
-# picked up by the next run a few minutes later, so a real burst of breaking
-# news still clears quickly, just spaced out rather than flooded. Keeping it
-# small also keeps each run's summarization calls well under the LLM free
-# tier's per-minute limit, and total API usage barely changes with the faster
-# schedule because every classification/summary is cached in the dedup DB -
-# the work scales with how much news there is, not how often the bot runs.
-#
-# Raised from 3 to 6: at 3, the high-volume Middle East / war bucket filled
-# every slot and starved finance, US/EU politics and tech. The extra room,
-# together with the per-topic round-robin in main.py (_diversify_by_topic),
-# lets each run carry a spread across categories instead of one firehose.
-#
-# Raised again 6 -> 10 for more total volume. NOTE the real ceiling on how
-# much can post per DAY is the shared Gemini free-tier budget (~500 calls/day
-# across classification + summarization, see filter.py / summarize.py): once
-# that's exhausted, summaries fail and stories defer to the next day. If you
-# want substantially more throughput, raise that quota (a paid Gemini key),
-# not just this number.
-MAX_POSTS_PER_RUN = int(os.getenv("MAX_POSTS_PER_RUN", "2"))
+# Cap each run and space successful posts so delayed Actions runs do not
+# create a burst. The dynamically expanded lookback in main.py preserves
+# recent stories when GitHub delays a scheduled run.
+MAX_POSTS_PER_RUN = int(os.getenv("MAX_POSTS_PER_RUN", "4"))
 MIN_SECONDS_BETWEEN_POSTS = int(
-    os.getenv("MIN_SECONDS_BETWEEN_POSTS", "60"))
+    os.getenv("MIN_SECONDS_BETWEEN_POSTS", "300"))
 
 # How far back to look when clustering (minutes) - stories older than this
 # window are considered separate news cycles even if titles are similar
-CLUSTER_WINDOW_MINUTES = int(os.getenv("CLUSTER_WINDOW_MINUTES", "40"))
-MAX_STORY_AGE_MINUTES = int(os.getenv("MAX_STORY_AGE_MINUTES", "25"))
+CLUSTER_WINDOW_MINUTES = int(os.getenv("CLUSTER_WINDOW_MINUTES", "240"))
+MAX_STORY_AGE_MINUTES = int(os.getenv("MAX_STORY_AGE_MINUTES", "120"))
 
 # Storage
 DB_PATH = "posted_stories.db"

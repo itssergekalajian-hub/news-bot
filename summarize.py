@@ -135,6 +135,16 @@ _POLICY_TERMS = {
     "policy", "law", "bill", "parliament", "congress", "government", "minister",
     "sanction", "tariff", "election", "court", "legislation", "regulation",
 }
+_ENERGY_PATTERN = re.compile(
+    r"\b(?:" + "|".join(
+        re.escape(term) for term in sorted(_ENERGY_TERMS, key=len, reverse=True)
+    ) + r")\b"
+)
+_POLICY_PATTERN = re.compile(
+    r"\b(?:" + "|".join(
+        re.escape(term) for term in sorted(_POLICY_TERMS, key=len, reverse=True)
+    ) + r")\b"
+)
 
 
 def _escape_markdown(text):
@@ -146,12 +156,12 @@ def _category_badge(cluster):
         [cluster.get("title", "")]
         + [member.get("title", "") for member in cluster.get("members", [])]
     ).casefold()
-    if any(term in text for term in _ENERGY_TERMS):
+    if _ENERGY_PATTERN.search(text):
         return "⚡ ENERGY"
     if topic_bucket(cluster) == "finance" or any(
             term in text for term in ("market", "stocks", "shares", "trading", "economy")):
         return "📈 MARKETS"
-    if any(term in text for term in _POLICY_TERMS):
+    if _POLICY_PATTERN.search(text):
         return "🏛️ POLICY"
     return _CATEGORY_BADGES.get(topic_bucket(cluster), "🌍 GEOPOLITICS")
 

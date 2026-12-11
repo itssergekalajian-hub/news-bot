@@ -107,20 +107,35 @@ def _cluster_is_fresh(cluster: dict, now: float,
     return age is not None and 0 <= age <= max_age_minutes
 
 
+def _effective_max_age_minutes(run_started_at: float,
+                               previous_run_at: float | None) -> int:
+    if previous_run_at is None:
+        return MAX_STORY_AGE_MINUTES
+    gap_minutes = int((run_started_at - previous_run_at) / 60)
+    return min(480, max(MAX_STORY_AGE_MINUTES, gap_minutes + 30))
+
+
+def _wait_for_post_spacing(store: Storage) -> None:
+    last_posted_at = store.get_last_telegram_post_at()
+    if last_posted_at is None:
+        return
+    remaining = MIN_SECONDS_BETWEEN_POSTS - (time.time() - last_posted_at)
+    if remaining > 0:
+        time.sleep(remaining)
+
+
 def run_once(store: Storage):
     run_started_at = time.time()
     previous_run_at = store.get_last_run_at()
-    catch_up_run = (
-        previous_run_at is not None
-        and run_started_at - previous_run_at > 30 * 60
-    )
     store.record_run_at(run_started_at)
-    max_posts_this_run = min(MAX_POSTS_PER_RUN, 1) if catch_up_run else MAX_POSTS_PER_RUN
-    max_age_minutes = 20 if catch_up_run else MAX_STORY_AGE_MINUTES
-    if catch_up_run:
+    effective_max_age_minutes = _effective_max_age_minutes(
+        run_started_at, previous_run_at)
+    lookback_minutes = max(CLUSTER_WINDOW_MINUTES, effective_max_age_minutes)
+    if (previous_run_at is not None
+            and effective_max_age_minutes > MAX_STORY_AGE_MINUTES):
         logger.info(
-            "Delayed scheduled run detected; limiting to one story no older "
-            "than %d minutes", max_age_minutes)
+            "Delayed scheduled run detected; expanding story lookback to "
+            "%d minutes", effective_max_age_minutes)
 
     new_entries = fetch_all_entries()
     logger.info("Fetched %d entries from sources", len(new_entries))
@@ -139,7 +154,7 @@ def run_once(store: Storage):
             new_count += 1
     logger.info("%d new entries stored", new_count)
 
-    recent_rows = store.get_recent_entries(CLUSTER_WINDOW_MINUTES)
+    recent_rows = store.get_recent_entries(lookback_minutes)
     recent_entries = [
         {
             "entry_id": r[0], "title": r[1], "link": r[2],
@@ -158,7 +173,7 @@ def run_once(store: Storage):
     fresh_clusters = []
     for cluster in clusters:
         age = _cluster_age_minutes(cluster, freshness_now)
-        if age is None or age < 0 or age > max_age_minutes:
+        if age is None or age < 0 or age > effective_max_age_minutes:
             # Entries were inserted into seen_entries above, so stale feed
             # items are consumed without entering the posting/classification queue.
             continue
@@ -233,7 +248,7 @@ def run_once(store: Storage):
 
     def try_summarize_and_post(cluster, allow_split_retry=True, enriched=None):
         nonlocal posted_this_run, posted_with_media_count
-        if posted_this_run >= max_posts_this_run:
+        if posted_this_run >= MAX_POSTS_PER_RUN:
             return  # cap reached - remaining candidates stay cached as
                      # relevant and get picked up on the next run instead
         try:
@@ -304,8 +319,7 @@ def run_once(store: Storage):
                     [m["link"] for m in cluster["members"][:3]],
                 )
 
-            if posted_this_run:
-                time.sleep(MIN_SECONDS_BETWEEN_POSTS)
+            _wait_for_post_spacing(store)
             sent_as = post_to_channel(
                 summary,
                 sources=list(cluster["sources"]),
@@ -340,10 +354,10 @@ def run_once(store: Storage):
     # showing up. Anything past the per-run cap stays cached for the next run.
     ordered_ready = _diversify_by_topic(ready_to_post)
     for cluster in ordered_ready:
-        if posted_this_run >= max_posts_this_run:
+        if posted_this_run >= MAX_POSTS_PER_RUN:
             logger.info(
                 "Reached per-run post cap (%d) - remaining candidates will "
-                "be picked up on later scheduled runs.", max_posts_this_run,
+                "be picked up on later scheduled runs.", MAX_POSTS_PER_RUN,
             )
             break
         try:
@@ -419,6 +433,7 @@ def run_sports_scores(store: Storage):
             lines.append(f"{r['league']}: {title}")
             store.mark_posted(f"sports_result:{r['event_id']}", title=title)
         try:
+            _wait_for_post_spacing(store)
             post_to_channel("\n".join(lines), sources=["TheSportsDB"])
             logger.info("Posted sports results digest (%d matches)", len(new_results))
         except Exception as e:
@@ -432,6 +447,7 @@ def run_sports_scores(store: Storage):
             lines.append(f"{fx['league']}: {title} - {when_str}")
             store.mark_posted(f"sports_fixture:{fx['event_id']}", title=title)
         try:
+            _wait_for_post_spacing(store)
             post_to_channel("\n".join(lines), sources=["TheSportsDB"])
             logger.info("Posted sports fixtures digest (%d matches)", len(new_fixtures))
         except Exception as e:

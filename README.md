@@ -2,7 +2,7 @@
 
 Fully automated Telegram channel bot. Polls balanced sources (wire services +
 left-leaning + right-leaning outlets, plus X accounts and Telegram channels —
-see below) every 5 minutes via a GitHub Actions scheduled workflow, only
+see below) twice hourly via a GitHub Actions scheduled workflow, only
 posts a story once it's confirmed by a wire service OR by outlets from at
 least two different political leanings, then posts a neutral, fact-first
 summary. Runs entirely on GitHub's infrastructure — you don't manage a VPS,
@@ -253,21 +253,21 @@ repository secret**. Add these three:
 
 ## 5. That's it — it's already running
 
-The workflow at `.github/workflows/news-bot.yml` runs every 10 minutes
+The workflow at `.github/workflows/news-bot.yml` runs twice an hour
 automatically once it's on the `main` branch. No further setup. It posts
-only a few stories per run (`MAX_POSTS_PER_RUN` in `config.py`), so the
-channel updates like a natural, steady feed — news appears within a few
-minutes of breaking rather than arriving in a big batch.
+up to four stories per run, with at least five minutes between messages.
+If GitHub delays a run, the bot expands its story lookback to retain recent
+eligible news without dumping messages together.
 
 This frequent cadence is affordable because the repo is **public** — public
 repos get unlimited free GitHub Actions minutes. If you ever switch it back
 to private, widen the schedule interval: private repos have a metered
-~2000-minute monthly allowance, and running every 5 minutes would exhaust it
-in a couple of days and then halt all runs until the quota resets.
+~2000-minute monthly allowance, and this schedule uses about 1,440 minutes
+per month before setup and processing overhead.
 
 To verify it's working:
 - Go to the **Actions** tab in your repo → you'll see "News Bot Run" firing
-  every ~5 minutes.
+  about every 30 minutes.
 - Click any run → expand "Run news bot" to see the logs (same info you'd
   get from `journalctl` on a VPS).
 - You can also trigger a run immediately: Actions tab → News Bot Run →
@@ -721,17 +721,18 @@ Edit `config.py`:
 - `TITLE_SIMILARITY_THRESHOLD` — how strictly headlines must match to be
   treated as the same event (0-1, default 0.55).
 - `CLUSTER_WINDOW_MINUTES` — how far back to look when matching related
-  headlines (default 40).
-- `MAX_POSTS_PER_RUN` — maximum news stories sent per scheduled run (default 2).
+  headlines (default 240; delayed runs can expand this to 480).
+- `MAX_POSTS_PER_RUN` — maximum news stories sent per scheduled run (default 4).
 - `MIN_SECONDS_BETWEEN_POSTS` — pause between separate posts in one run
-  (default 60).
+  (default 300 seconds).
 - `MAX_STORY_AGE_MINUTES` — maximum age of a verified story timestamp before
-  it is discarded (default 25 minutes).
+  it is discarded (default 120 minutes, dynamically expanded after delayed
+  runs to a maximum of 480 minutes).
 
 To change how often it runs, edit the `cron` line in
 `.github/workflows/news-bot.yml` (standard cron syntax). Note: GitHub's
 free-tier scheduler is best-effort and can lag behind the exact schedule
-during high load — 5 minutes is close to the practical minimum.
+during high load.
 
 ## Known limitations
 
@@ -749,5 +750,5 @@ during high load — 5 minutes is close to the practical minimum.
   differently) or merge two distinct stories with similar wording. This is
   the main thing to watch/tune over the first couple weeks.
 - If a run fails (e.g. a transient network error), the next scheduled run
-  5 minutes later picks up where it left off — nothing is lost, just
+  on the next scheduled run picks up eligible recent stories — nothing is lost, just
   delayed.
