@@ -91,7 +91,8 @@ class Storage:
                     media_type TEXT,
                     photo_candidates TEXT NOT NULL DEFAULT '[]',
                     publisher_url TEXT NOT NULL DEFAULT '',
-                    has_timestamp INTEGER NOT NULL DEFAULT 0
+                    has_timestamp INTEGER NOT NULL DEFAULT 0,
+                    full_text TEXT NOT NULL DEFAULT ''
                 )
             """)
             entry_cols = [row[1] for row in conn.execute("PRAGMA table_info(seen_entries)").fetchall()]
@@ -112,6 +113,11 @@ class Storage:
                 conn.execute(
                     "ALTER TABLE seen_entries ADD COLUMN has_timestamp INTEGER "
                     "NOT NULL DEFAULT 0"
+                )
+            if "full_text" not in entry_cols:
+                conn.execute(
+                    "ALTER TABLE seen_entries ADD COLUMN full_text TEXT "
+                    "NOT NULL DEFAULT ''"
                 )
 
             conn.execute("""
@@ -136,17 +142,17 @@ class Storage:
 
     def add_entry(self, entry_id, title, link, source, lean, published, cluster_key,
                   media_url=None, media_type=None, photo_candidates=None,
-                  publisher_url="", has_timestamp=False):
+                  publisher_url="", has_timestamp=False, full_text=""):
         with self._conn() as conn:
             conn.execute(
                 """INSERT OR IGNORE INTO seen_entries
                    (entry_id, title, link, source, lean, published, cluster_key,
                     media_url, media_type, photo_candidates, publisher_url,
-                    has_timestamp)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    has_timestamp, full_text)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (entry_id, title, link, source, lean, published, cluster_key,
                  media_url, media_type, json.dumps(photo_candidates or []),
-                 publisher_url, int(bool(has_timestamp))),
+                 publisher_url, int(bool(has_timestamp)), full_text[:2200]),
             )
 
     def get_recent_entries(self, window_minutes: int):
@@ -155,7 +161,7 @@ class Storage:
             rows = conn.execute(
                 """SELECT entry_id, title, link, source, lean, published, cluster_key,
                           media_url, media_type, photo_candidates, publisher_url,
-                          has_timestamp
+                          has_timestamp, full_text
                    FROM seen_entries WHERE published >= ?""",
                 (cutoff,),
             ).fetchall()

@@ -11,6 +11,7 @@ Actions logs for warnings if a channel stops appearing.
 import hashlib
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
 
 import requests
 from bs4 import BeautifulSoup
@@ -74,7 +75,7 @@ def _extract_media(msg):
     return None, None
 
 
-def _fetch_channel(name: str, username: str, lean: str):
+def _fetch_channel(name: str, username: str, lean: str, optional: bool = False):
     url = f"https://t.me/s/{username}"
     entries = []
     try:
@@ -92,11 +93,15 @@ def _fetch_channel(name: str, username: str, lean: str):
     # placeholder page rather than a 404, so this would otherwise fail
     # silently). Surface it so a bad handle is visible in the run log.
     if not messages:
-        logger.warning(
-            "Telegram channel '%s' (@%s) returned no posts - check the username "
-            "(wrong/renamed/private handles fetch nothing without erroring).",
-            name, username,
-        )
+        if optional:
+            logger.debug("Optional Telegram channel @%s has no public posts",
+                         username)
+        else:
+            logger.warning(
+                "Telegram channel '%s' (@%s) returned no posts - check the username "
+                "(wrong/renamed/private handles fetch nothing without erroring).",
+                name, username,
+            )
 
     for msg in messages:
         post_attr = msg.get("data-post")  # e.g. "brics_info/12345"
@@ -111,8 +116,10 @@ def _fetch_channel(name: str, username: str, lean: str):
         if not text:
             continue
 
-        # Use first ~120 chars as a "title" for clustering purposes
-        title = text[:200]
+        # Keep a clean first sentence for clustering, with the original post
+        # preserved separately for context and casualty/target details.
+        first_sentence = re.split(r"(?<=[.!?])\s+", text, maxsplit=1)[0].strip()
+        title = _truncate_title(first_sentence or text)
 
         time_el = msg.select_one("time.time")
         published = 0.0
@@ -131,6 +138,8 @@ def _fetch_channel(name: str, username: str, lean: str):
         entries.append({
             "entry_id": _entry_id(username, post_id),
             "title": title,
+            "full_text": text[:2200],
+            "summary": text[:2200],
             "link": f"https://t.me/{username}/{post_id}",
             "source": name,
             "lean": lean,
@@ -147,9 +156,28 @@ def _fetch_channel(name: str, username: str, lean: str):
     return entries
 
 
-def fetch_all_telegram_entries():
-    all_entries = []
-    for src in TELEGRAM_SOURCES:
-        entries = _fetch_channel(src["name"], src["username"], src["lean"])
-        all_entries.extend(entries)
-    return all_entries
+def _truncate_title(text: str, limit: int = 180) -> str:
+    if len(text) <= limit:
+        return text
+    truncated = text[:limit - 1].rsplit(" ", 1)[0].rstrip()
+    return (truncated or text[:limit - 1].rstrip()) + "…"
+
+
+def _fetch_source(src: dict) -> list[dict]:
+    try:
+        entries = _fetch_channel(
+            src["name"], src["username"], src["lean"],
+            optional=bool(src.get("optional")),
+        )
+    except Exception as exc:
+        logger.warning("Failed to parse Telegram channel %s: %s",
+                       src["name"], exc)
+        return []
+    return entries
+
+
+def fetch_all_telegram_entries(sources=None):
+    channels = TELEGRAM_SOURCES if sources is None else sources
+    with ThreadPoolExecutor(max_workers=10) as executor:
+        results = list(executor.map(_fetch_source, channels))
+    return [entry for entries in results for entry in entries]

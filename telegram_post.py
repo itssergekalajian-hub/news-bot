@@ -38,6 +38,7 @@ BASE_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
 # Telegram caption limit is 1024 chars; message text limit is 4096.
 CAPTION_LIMIT = 1024
+SAFE_CAPTION_LIMIT = 1000
 
 # Telegram Bot API upload ceilings: photos up to 10 MB, other files (video)
 # up to 50 MB. We download up to a little over the relevant cap and bail if a
@@ -98,6 +99,15 @@ def _build_footer(sources, source_links=None):
         if links:
             return "\n\n📰 Sources: " + " · ".join(links)
     return "\n\n📰 Sources: " + ", ".join(sorted(sources))
+
+
+def _truncate_caption(text: str, limit: int = SAFE_CAPTION_LIMIT) -> str:
+    if len(text) <= limit:
+        return text
+    boundary = text.rfind(" ", 0, limit - 1)
+    if boundary < limit // 2:
+        boundary = limit - 1
+    return text[:boundary].rstrip() + "…"
 
 
 def _send_message(text: str, disable_notification: bool = False):
@@ -228,12 +238,16 @@ def post_to_channel(text: str, sources: list, media_url: str = None,
     the plain-text send fails."""
     has_compact_source = "\n\n📰 [Source](" in text
     full_text = text if has_compact_source else text + _build_footer(sources, source_links)
-    caption = full_text if len(full_text) <= CAPTION_LIMIT else text[:CAPTION_LIMIT - 3] + "..."
+    caption = _truncate_caption(full_text)
     store = Storage(DB_PATH)
     last_posted_at = store.get_last_telegram_post_at()
     age_since_post = (time.time() - last_posted_at
                       if last_posted_at is not None else None)
-    high_impact = "🔴 high impact" in text.casefold()
+    lowered_text = text.casefold()
+    high_impact = (
+        "🔴 high impact" in lowered_text
+        or "🚨 breaking" in lowered_text
+    )
     quiet_notification = (
         disable_notification
         or (not high_impact and age_since_post is not None
@@ -259,7 +273,7 @@ def post_to_channel(text: str, sources: list, media_url: str = None,
                            quiet_notification):
             store.record_telegram_post_at()
             # If we had to truncate the caption, send the full text as a follow-up
-            if len(full_text) > CAPTION_LIMIT:
+            if len(full_text) > SAFE_CAPTION_LIMIT:
                 _send_message(full_text, quiet_notification)
                 store.record_telegram_post_at()
             return media_field  # "video" or "photo"

@@ -231,7 +231,7 @@ def _usable_image(url: str, allow_thumbnail: bool = False) -> bool:
 
 def _fetch_article_details(
         url: str) -> tuple[list[str], str | None]:
-    """Return verified hero image URLs and the first three body paragraphs."""
+    """Return verified hero image URLs and up to 10 body paragraphs."""
     if not url:
         return [], None
     if url in _ARTICLE_DETAILS_CACHE:
@@ -283,17 +283,17 @@ def _fetch_article_details(
             text = paragraph.get_text(" ", strip=True)
             if text:
                 paragraphs.append(text)
-                if len(paragraphs) == 3:
+                if len(paragraphs) == 10:
                     break
         if paragraphs:
-            context = "\n".join(paragraphs)
+            context = "\n".join(paragraphs)[:3500]
 
     _ARTICLE_DETAILS_CACHE[url] = image_urls, context
     return image_urls, context
 
 
 def fetch_article_context(url: str, publisher_url: str = "") -> str | None:
-    """Fetch the first three substantive paragraphs from an article page."""
+    """Fetch up to 10 substantive paragraphs from an article page."""
     return _fetch_article_details(resolve_article_url(url, publisher_url))[1]
 
 
@@ -391,13 +391,13 @@ def _sanitize_feed_xml(raw_bytes: bytes) -> bytes:
     )
 
 
-def fetch_all_entries():
+def fetch_all_entries(sources=None, telegram_sources=None):
     """
     Returns a list of dicts: {entry_id, title, link, source, lean, published}
     Skips sources that fail to fetch (logs a warning, doesn't crash the run).
     """
     all_entries = []
-    for src in SOURCES:
+    for src in (SOURCES if sources is None else sources):
         try:
             response = FEED_SESSION.get(src["url"], timeout=FEED_REQUEST_TIMEOUT)
             if getattr(response, "status_code", None) == 415:
@@ -455,7 +455,7 @@ def fetch_all_entries():
             continue
 
     try:
-        telegram_entries = fetch_all_telegram_entries()
+        telegram_entries = fetch_all_telegram_entries(telegram_sources)
         all_entries.extend(telegram_entries)
         logger.info("Fetched %d entries from Telegram channels", len(telegram_entries))
     except Exception as e:

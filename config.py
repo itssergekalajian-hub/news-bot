@@ -10,6 +10,13 @@ This is not a claim about objective truth - it's a heuristic for
 import os
 
 SOURCES = [
+    # --- Conflict, defense and regional reporting ---
+    {"name": "Breaking Defense", "url": "https://breakingdefense.com/feed/", "lean": "defense_breaking"},
+    {"name": "Defense One", "url": "https://www.defenseone.com/rss/all/", "lean": "defense_one"},
+    {"name": "Middle East Eye", "url": "https://www.middleeasteye.net/rss", "lean": "mideast_eye"},
+    {"name": "SCMP Asia / China", "url": "https://www.scmp.com/rss/91/feed", "lean": "scmp_asia"},
+    {"name": "Kinetic Conflict Headlines (Google News)", "url": "https://news.google.com/rss/search?q=(airstrike+OR+missile+OR+killed+OR+military+strike)+when:12h&hl=en-US&gl=US&ceid=US:en", "lean": "wire"},
+
     # --- Top global headlines: Google News' "Top Stories" and "World"
     # aggregators - algorithmically the biggest stories in the world right now
     # (Reuters/AP/BBC/etc.). Auto-confirming (top_wire) and first priority in
@@ -222,6 +229,9 @@ TELEGRAM_SOURCES = [
     # Public preview handles that consistently returned no posts
     # (realDonaldTrump and netanyahu) are intentionally disabled.
     {"name": "Ali Khamenei (official)", "username": "khamenei_ir", "lean": "ir_source"},
+    {"name": "War Monitors", "username": "warmonitors", "lean": "osint_warmonitors", "optional": True},
+    {"name": "Intel Republic", "username": "IntelRepublic", "lean": "osint_intelrepublic", "optional": True},
+    {"name": "Aurora Intel", "username": "aurora_intel", "lean": "osint_aurora", "optional": True},
 ]
 
 # Minimum requirement for a story to be considered "confirmed" and postable:
@@ -245,9 +255,11 @@ NEAR_DUP_THRESHOLD = 0.4
 # Cap each run and space successful posts so delayed Actions runs do not
 # create a burst. The dynamically expanded lookback in main.py preserves
 # recent stories when GitHub delays a scheduled run.
-MAX_POSTS_PER_RUN = int(os.getenv("MAX_POSTS_PER_RUN", "4"))
+MAX_POSTS_PER_RUN = int(os.getenv("MAX_POSTS_PER_RUN", "8"))
 MIN_SECONDS_BETWEEN_POSTS = int(
-    os.getenv("MIN_SECONDS_BETWEEN_POSTS", "300"))
+    os.getenv("MIN_SECONDS_BETWEEN_POSTS", "90"))
+LIVE_WATCH_MINUTES = int(os.getenv("LIVE_WATCH_MINUTES", "18"))
+LIVE_POLL_SECONDS = 180
 
 # How far back to look when clustering (minutes) - stories older than this
 # window are considered separate news cycles even if titles are similar

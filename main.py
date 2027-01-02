@@ -25,6 +25,7 @@ import time
 from config import (
     DB_PATH, CLUSTER_WINDOW_MINUTES, MAX_POSTS_PER_RUN,
     MAX_STORY_AGE_MINUTES, MIN_SECONDS_BETWEEN_POSTS,
+    LIVE_WATCH_MINUTES, LIVE_POLL_SECONDS, SOURCES, TELEGRAM_SOURCES,
 )
 from storage import Storage, normalize_headline
 from fetcher import fetch_all_entries, resolve_cluster_article_links
@@ -53,29 +54,99 @@ def _posted_headline(summary: str, fallback: str) -> str:
     return fallback
 
 
-# Order buckets so under-represented categories get a posting slot before the
-# firehose "general" (Middle East / war) bucket in each round-robin cycle.
-_BUCKET_ORDER = ["top", "finance", "us", "europe", "tech", "caucasus", "sports", "general"]
+# Severity-ranked buckets. Scores sort stories within each bucket.
+_BUCKET_ORDER = [
+    "conflict_geopolitics", "top", "macro_energy", "world_powers", "tech",
+]
+_KINETIC_RE = re.compile(
+    r"\b(?:airstrike|strike|bombed|bombing|shelling|missile|drone|"
+    r"intercepted|killed|dead|casualties|assassinated|eliminated|raid|"
+    r"invasion|offensive|troops|warship|tanker|explosion|blast|ceasefire|"
+    r"retaliation|nuclear|coup|sanctions|blockade|hostage)\b",
+    re.IGNORECASE,
+)
+_FLASHPOINT_RE = re.compile(
+    r"\b(?:Lebanon|Beirut|Israel|Gaza|West Bank|Iran|Syria|Iraq|Yemen|"
+    r"Houthi|Red Sea|Hormuz|Ukraine|Russia|Kyiv|Moscow|Taiwan|China|"
+    r"North Korea|NATO)\b",
+    re.IGNORECASE,
+)
+_LOW_STAKES_RE = re.compile(
+    r"\b(?:minor appointment|routine appointment|resigns|resignation|"
+    r"local tax bands?|filing delay|filing delays|celebrity pardon|"
+    r"symbolic pardon|minor sports?)\b",
+    re.IGNORECASE,
+)
+_ENERGY_RE = re.compile(
+    r"\b(?:oil|gas|lng|opec|energy|pipeline|refinery|electricity|"
+    r"power grid|crude|shipping)\b",
+    re.IGNORECASE,
+)
+_WORLD_POWER_RE = re.compile(
+    r"\b(?:united states|u\.s\.|white house|pentagon|european union|"
+    r"europe|nato|china|taiwan|north korea|russia|ukraine)\b",
+    re.IGNORECASE,
+)
+_TECH_RE = re.compile(
+    r"\b(?:artificial intelligence|ai|cyberattack|cyber attack|"
+    r"semiconductor|chip|technology|tech)\b",
+    re.IGNORECASE,
+)
 
 
-def _diversify_by_topic(clusters: list) -> list:
-    """Reorder ready-to-post clusters by round-robining across topic buckets,
-    so a single high-volume category can't fill every slot and crowd out
-    finance, US/EU politics, tech, etc. Each bucket keeps its own internal
-    order; empty buckets are simply skipped."""
+def score_cluster(cluster: dict, now: float) -> int:
+    """Score conflict urgency, flashpoint relevance, corroboration and age."""
+    text = " ".join(
+        [cluster.get("title", "")]
+        + [str(member.get("title", "")) + " " + str(member.get("full_text", ""))
+           for member in cluster.get("members", [])]
+    )
+    score = 60 if _KINETIC_RE.search(text) else 0
+    score += 30 if _FLASHPOINT_RE.search(text) else 0
+    score += 10 * len(cluster.get("sources", set()))
+    age = _cluster_age_minutes(cluster, now)
+    if age is not None and 0 <= age < 60:
+        score += round(25 * (60 - age) / 60)
+    if _LOW_STAKES_RE.search(text):
+        score -= 35
+    return score
+
+
+def _priority_bucket(cluster: dict, now: float) -> str:
+    score = score_cluster(cluster, now)
+    text = " ".join(
+        [cluster.get("title", "")]
+        + [str(member.get("title", "")) + " " + str(member.get("full_text", ""))
+           for member in cluster.get("members", [])]
+    )
+    if score >= 60 and (_KINETIC_RE.search(text) or _FLASHPOINT_RE.search(text)):
+        return "conflict_geopolitics"
+    if _ENERGY_RE.search(text) or topic_bucket(cluster) == "finance":
+        return "macro_energy"
+    if _WORLD_POWER_RE.search(text):
+        return "world_powers"
+    if _TECH_RE.search(text) or topic_bucket(cluster) == "tech":
+        return "tech"
+    if topic_bucket(cluster) == "top":
+        return "top"
+    return "world_powers"
+
+
+def _diversify_by_topic(clusters: list, now: float | None = None) -> list:
+    """Order by severity while reserving up to 75% of slots for conflict."""
+    now = time.time() if now is None else now
     buckets = {}
     for c in clusters:
-        buckets.setdefault(topic_bucket(c), []).append(c)
-    ordered = []
-    progressed = True
-    while progressed:
-        progressed = False
-        # Known buckets in priority order, then any unexpected ones.
-        for b in _BUCKET_ORDER + [k for k in buckets if k not in _BUCKET_ORDER]:
-            lst = buckets.get(b)
-            if lst:
-                ordered.append(lst.pop(0))
-                progressed = True
+        bucket = _priority_bucket(c, now)
+        buckets.setdefault(bucket, []).append(c)
+    for bucket in buckets.values():
+        bucket.sort(key=lambda cluster: score_cluster(cluster, now), reverse=True)
+
+    conflict_limit = int(MAX_POSTS_PER_RUN * 0.75)
+    conflict = buckets.get("conflict_geopolitics", [])
+    ordered = conflict[:conflict_limit]
+    for bucket_name in _BUCKET_ORDER[1:]:
+        ordered.extend(buckets.get(bucket_name, []))
     return ordered
 
 
@@ -124,7 +195,8 @@ def _wait_for_post_spacing(store: Storage) -> None:
         time.sleep(remaining)
 
 
-def run_once(store: Storage):
+def run_once(store: Storage, rss_sources=None, telegram_sources=None,
+             max_age_override=None, minimum_score=None):
     run_started_at = time.time()
     previous_run_at = store.get_last_run_at()
     store.record_run_at(run_started_at)
@@ -137,7 +209,7 @@ def run_once(store: Storage):
             "Delayed scheduled run detected; expanding story lookback to "
             "%d minutes", effective_max_age_minutes)
 
-    new_entries = fetch_all_entries()
+    new_entries = fetch_all_entries(rss_sources, telegram_sources)
     logger.info("Fetched %d entries from sources", len(new_entries))
 
     new_count = 0
@@ -150,6 +222,7 @@ def run_once(store: Storage):
                 photo_candidates=e.get("photo_candidates"),
                 publisher_url=e.get("publisher_url", ""),
                 has_timestamp=e.get("has_timestamp", False),
+                full_text=e.get("full_text", e.get("summary", "")),
             )
             new_count += 1
     logger.info("%d new entries stored", new_count)
@@ -163,6 +236,7 @@ def run_once(store: Storage):
             "photo_candidates": json.loads(r[9] or "[]"),
             "publisher_url": r[10] if len(r) > 10 else "",
             "has_timestamp": bool(r[11]) if len(r) > 11 else False,
+            "full_text": r[12] if len(r) > 12 else "",
         }
         for r in recent_rows
     ]
@@ -173,7 +247,9 @@ def run_once(store: Storage):
     fresh_clusters = []
     for cluster in clusters:
         age = _cluster_age_minutes(cluster, freshness_now)
-        if age is None or age < 0 or age > effective_max_age_minutes:
+        max_age = (max_age_override if max_age_override is not None
+                   else effective_max_age_minutes)
+        if age is None or age < 0 or age > max_age:
             # Entries were inserted into seen_entries above, so stale feed
             # items are consumed without entering the posting/classification queue.
             continue
@@ -348,11 +424,14 @@ def run_once(store: Storage):
         except Exception as e:
             logger.error("Failed to summarize/post cluster '%s': %s", cluster["title"][:80], e)
 
-    # Spread the run's posts across topics (finance / US / EU / tech / ...)
-    # instead of letting the high-volume Middle East / war bucket take every
-    # slot - that starvation is why finance and US/EU politics were rarely
-    # showing up. Anything past the per-run cap stays cached for the next run.
-    ordered_ready = _diversify_by_topic(ready_to_post)
+    # Rank urgent kinetic/geopolitical stories first, while limiting them to
+    # 75% of the run's slots so major non-conflict news can still surface.
+    if minimum_score is not None:
+        ready_to_post = [
+            cluster for cluster in ready_to_post
+            if score_cluster(cluster, time.time()) >= minimum_score
+        ]
+    ordered_ready = _diversify_by_topic(ready_to_post, time.time())
     for cluster in ordered_ready:
         if posted_this_run >= MAX_POSTS_PER_RUN:
             logger.info(
@@ -372,6 +451,39 @@ def run_once(store: Storage):
         "Run complete. Posted %d new stories (%d with media, %d text-only).",
         posted_this_run, posted_with_media_count, posted_this_run - posted_with_media_count,
     )
+
+
+def run_live_watch(store: Storage):
+    """Poll conflict and Telegram sources for fresh, high-scoring updates."""
+    watch_sources = [
+        source for source in SOURCES
+        if source.get("lean") in {
+            "defense_breaking", "defense_one", "mideast_eye", "scmp_asia",
+        } or "airstrike+OR+missile+OR+killed+OR+military+strike" in source["url"]
+    ]
+    deadline = time.monotonic() + LIVE_WATCH_MINUTES * 60
+    logger.info(
+        "Starting %d-minute live conflict watch (%d-second polling)",
+        LIVE_WATCH_MINUTES, LIVE_POLL_SECONDS,
+    )
+    while time.monotonic() < deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(LIVE_POLL_SECONDS, remaining))
+        logger.info("Live watch poll: checking conflict and Telegram sources")
+        try:
+            run_once(
+                store,
+                rss_sources=watch_sources,
+                telegram_sources=TELEGRAM_SOURCES,
+                max_age_override=25,
+                minimum_score=55,
+            )
+        except Exception as exc:
+            logger.error("Live watch poll failed: %s", exc, exc_info=True)
+        if time.monotonic() >= deadline:
+            break
 
 
 def run_sports_scores(store: Storage):
@@ -465,6 +577,11 @@ def main():
     except Exception as e:
         logger.error("Unhandled error in news run: %s", e, exc_info=True)
         sys.exit(1)
+
+    try:
+        run_live_watch(store)
+    except Exception as e:
+        logger.error("Live watch failed: %s", e, exc_info=True)
 
     try:
         run_sports_scores(store)

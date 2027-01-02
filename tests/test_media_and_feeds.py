@@ -23,6 +23,7 @@ import main
 from storage import Storage
 import summarize
 import telegram_post
+import telegram_fetcher
 
 
 class FakeFeedResponse:
@@ -51,8 +52,8 @@ class FeedAndMediaTests(unittest.TestCase):
         previous = {key: os.environ.pop(key, None) for key in variables}
         try:
             importlib.reload(config)
-            self.assertEqual(config.MAX_POSTS_PER_RUN, 4)
-            self.assertEqual(config.MIN_SECONDS_BETWEEN_POSTS, 300)
+            self.assertEqual(config.MAX_POSTS_PER_RUN, 8)
+            self.assertEqual(config.MIN_SECONDS_BETWEEN_POSTS, 90)
             self.assertEqual(config.MAX_STORY_AGE_MINUTES, 120)
             self.assertEqual(config.CLUSTER_WINDOW_MINUTES, 240)
         finally:
@@ -156,6 +157,10 @@ class FeedAndMediaTests(unittest.TestCase):
 
                 telegram_post.post_to_channel(
                     "🔴 HIGH IMPACT\nA major story", sources=[])
+                self.assertFalse(send_message.call_args.args[1])
+
+                telegram_post.post_to_channel(
+                    "🚨 BREAKING — A major story", sources=[])
                 self.assertFalse(send_message.call_args.args[1])
 
     def test_undated_rss_items_have_no_fabricated_publication_time(self):
@@ -521,16 +526,16 @@ class FeedAndMediaTests(unittest.TestCase):
         ])
         self.assertEqual(len(sleep_durations), 1)
         self.assertAlmostEqual(
-            sleep_durations[0], 300, delta=0.1)
+            sleep_durations[0], 90, delta=0.1)
 
-    def test_post_spacing_enforces_five_minutes_across_runs(self):
+    def test_post_spacing_enforces_90_seconds_across_runs(self):
         fixed_now = 1_800_000_000.0
         store = SimpleNamespace(
             get_last_telegram_post_at=lambda: fixed_now - 1)
         with mock.patch.object(main.time, "time", return_value=fixed_now), \
                 mock.patch.object(main.time, "sleep") as sleep:
             main._wait_for_post_spacing(store)
-        sleep.assert_called_once_with(299)
+        sleep.assert_called_once_with(89)
 
     def test_storage_migrates_and_persists_publisher_url(self):
         with tempfile.TemporaryDirectory() as workdir:
@@ -559,6 +564,139 @@ class FeedAndMediaTests(unittest.TestCase):
             row = store.get_recent_entries(100)
 
         self.assertEqual(row[0][10], "https://publisher.test")
+
+    def test_storage_persists_full_telegram_post_text(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            store = Storage(os.path.join(workdir, "posted.db"))
+            body = "Confirmed details about the target and casualties. " * 12
+            store.add_entry(
+                "telegram-id", "First sentence.", "https://t.me/test/1",
+                "Test channel", "osint_test", time.time(), None,
+                full_text=body,
+            )
+            row = store.get_recent_entries(10)[0]
+        self.assertEqual(row[12], body[:2200])
+
+    def test_telegram_fetch_keeps_full_body_and_clean_short_title(self):
+        body = (
+            "An airstrike hit the military base. "
+            + "Officials reported additional casualties and damage. " * 20
+        )
+        html = (
+            '<div class="tgme_widget_message" data-post="testchannel/123">'
+            '<div class="tgme_widget_message_text">' + body + "</div>"
+            "</div>"
+        )
+        response = SimpleNamespace(text=html, raise_for_status=lambda: None)
+        with mock.patch.object(telegram_fetcher.requests, "get",
+                               return_value=response):
+            entries = telegram_fetcher._fetch_channel(
+                "Test", "testchannel", "osint_test")
+        self.assertEqual(entries[0]["title"], "An airstrike hit the military base.")
+        self.assertLessEqual(len(entries[0]["title"]), 180)
+        self.assertGreater(len(entries[0]["full_text"]), 200)
+        self.assertEqual(entries[0]["summary"], entries[0]["full_text"])
+
+    def test_conflict_scoring_prioritizes_kinetic_story_over_finance_filler(self):
+        now = time.time()
+        conflict = {
+            "title": "Airstrike kills officials in Beirut",
+            "members": [{
+                "title": "Missile strike hits a military base in Lebanon",
+                "full_text": "The attack killed 12 people.",
+                "published": now - 60,
+                "has_timestamp": True,
+            }],
+            "sources": {"Wire", "Middle East Eye"},
+            "leans": {"wire"},
+        }
+        filler = {
+            "title": "Routine corporate appointment announced",
+            "members": [{
+                "title": "Routine corporate appointment announced",
+                "published": now - 60,
+                "has_timestamp": True,
+            }],
+            "sources": {"Finance"},
+            "leans": {"finance_wire"},
+        }
+        self.assertGreater(main.score_cluster(conflict, now),
+                           main.score_cluster(filler, now))
+        ordered = main._diversify_by_topic([filler, conflict], now)
+        self.assertEqual(ordered[0], conflict)
+
+    def test_geopolitical_summary_has_three_or_four_bullets_under_caption_budget(self):
+        cluster = {
+            "title": "Forces strike a military site after overnight escalation",
+            "members": [{
+                "source": "Wire Service",
+                "link": "https://news.test/story",
+                "published": time.time(),
+            }],
+            "sources": {"Wire Service"},
+            "leans": {"wire"},
+        }
+        details = "Verified details identify the target, reported casualties, and the stated trigger."
+        result = "\n".join([
+            "🚨 BREAKING — Forces strike a military site after overnight escalation",
+            f"- The attack hit a named military facility after forces launched reported precision weapons. {details}",
+            f"- Officials confirmed casualties among military personnel, while local responders reported damage. {details}",
+            f"- The operation followed a reported cross-border attack, according to officials on both sides. {details}",
+            f"- Authorities warned of further retaliation as airspace restrictions and troop movements followed. {details}",
+        ])
+        formatted = summarize._format_post(result, cluster)
+        self.assertIsNotNone(formatted)
+        self.assertLessEqual(len(formatted), 1000)
+        self.assertIn("🚨 BREAKING", formatted)
+        self.assertEqual(
+            sum(line.startswith("• ") for line in formatted.splitlines()), 4)
+
+    def test_photo_caption_truncation_stops_at_a_word_boundary(self):
+        original = "verified-word " * 120
+        caption = telegram_post._truncate_caption(original)
+        self.assertLessEqual(len(caption), 1000)
+        self.assertTrue(caption.endswith("…"))
+        self.assertIn(caption[:-1], original)
+        self.assertEqual(original[len(caption) - 1], " ")
+
+    def test_article_context_keeps_up_to_ten_paragraphs_and_3500_chars(self):
+        paragraphs = "".join(
+            f"<p>Paragraph {index}: detailed reporting on targets and casualties.</p>"
+            for index in range(12)
+        )
+        response = SimpleNamespace(
+            text=f"<html><article>{paragraphs}</article></html>",
+            url="https://news.test/story",
+            raise_for_status=lambda: None,
+        )
+        fetcher._ARTICLE_DETAILS_CACHE.clear()
+        with mock.patch.object(fetcher.requests, "get", return_value=response):
+            context = fetcher.fetch_article_context(response.url)
+        self.assertEqual(context.count("\n"), 9)
+        self.assertLessEqual(len(context), 3500)
+
+    def test_live_watch_polls_every_three_minutes_and_uses_breaking_thresholds(self):
+        clock = [0.0]
+
+        def fake_sleep(seconds):
+            clock[0] += seconds
+
+        with (
+            mock.patch.object(main, "LIVE_WATCH_MINUTES", 6),
+            mock.patch.object(main, "LIVE_POLL_SECONDS", 180),
+            mock.patch.object(main.time, "monotonic",
+                              side_effect=lambda: clock[0]),
+            mock.patch.object(main.time, "sleep", side_effect=fake_sleep),
+            mock.patch.object(main, "run_once") as run_once,
+        ):
+            main.run_live_watch(object())
+        self.assertEqual(run_once.call_count, 2)
+        self.assertEqual(run_once.call_args.kwargs["max_age_override"], 25)
+        self.assertEqual(run_once.call_args.kwargs["minimum_score"], 55)
+        self.assertEqual(config.LIVE_POLL_SECONDS, 180)
+        self.assertEqual(run_once.call_args.kwargs["telegram_sources"],
+                         config.TELEGRAM_SOURCES)
+        self.assertEqual(len(run_once.call_args.kwargs["rss_sources"]), 5)
 
     def test_og_media_skips_generic_logo_images(self):
         html = (
@@ -598,8 +736,8 @@ class FeedAndMediaTests(unittest.TestCase):
             data = summarize._call_gemini({"contents": []})
 
         self.assertIn("candidates", data)
-        self.assertIn("gemini-3.5-flash-lite", post.call_args_list[0].args[0])
-        self.assertIn("gemini-3.8-flash", post.call_args_list[1].args[0])
+        self.assertIn("gemini-3.8-flash", post.call_args_list[0].args[0])
+        self.assertIn("gemini-3.5-flash-lite", post.call_args_list[1].args[0])
 
     def test_gemini_ignores_thoughts_and_retries_short_bullet_output(self):
         short = {
@@ -614,7 +752,7 @@ class FeedAndMediaTests(unittest.TestCase):
             "candidates": [{
                 "content": {"parts": [
                     {"thought": True, "text": "another internal plan"},
-                    {"text": "Headline\n- First verified fact\n- Second verified fact"},
+                    {"text": "Headline\n- First verified fact\n- Second verified fact\n- Third verified fact"},
                 ]},
             }],
         }
@@ -632,7 +770,7 @@ class FeedAndMediaTests(unittest.TestCase):
         self.assertEqual(call.call_args_list[2].kwargs["model"],
                          summarize.GEMINI_MODELS[1])
         self.assertNotIn("internal plan", result)
-        self.assertEqual(result.count("\n- "), 2)
+        self.assertEqual(result.count("\n- "), 3)
         self.assertEqual(
             summarize._response_text({
                 "candidates": [{

@@ -24,6 +24,7 @@ WAR_OSINT_SINGLE_SOURCE_LEANS = {
     "osint_isw", "osint_bno", "osint_faytuks", "osint_clashreport",
     "osint_megatron", "osint_alibk", "osint_wartranslated",
     "osint_intelslava", "osint_thecradle", "osint_warfareanalysis",
+    "osint_warmonitors", "osint_intelrepublic", "osint_aurora",
     # Official heads-of-state / leadership channels (Khamenei via ir_source,
     # Putin via ru_source). Allowed to
     # post alone because a leader's own statement is itself the news - but,
@@ -142,11 +143,8 @@ def is_confirmed(cluster) -> bool:
     return False
 
 
-# Topic buckets, used to diversify which stories actually post each run so a
-# very high-volume category (Middle East / war OSINT, which auto-confirms and
-# floods every run) doesn't fill all the slots and starve finance, US/EU
-# politics, tech, etc. Bucketing is by source lean: the specialized leans
-# below mark their category; everything else falls to "general".
+# Topic buckets, used for coarse classification and Telegram badges. The
+# severity-based run ordering is implemented in main.py.
 _US_LEANS = {"us_center", "us_media"}
 _EUROPE_LEANS = {"eu_media", "eu_center"}
 _CAUCASUS_LEANS = {"am_state", "am_media", "az_state", "az_media"}

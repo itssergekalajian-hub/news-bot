@@ -1,12 +1,11 @@
 # Centrist News Bot (GitHub Actions edition — no server needed)
 
-Fully automated Telegram channel bot. Polls balanced sources (wire services +
-left-leaning + right-leaning outlets, plus X accounts and Telegram channels —
-see below) twice hourly via a GitHub Actions scheduled workflow, only
-posts a story once it's confirmed by a wire service OR by outlets from at
-least two different political leanings, then posts a neutral, fact-first
-summary. Runs entirely on GitHub's infrastructure — you don't manage a VPS,
-a process, or uptime.
+Fully automated Telegram intelligence wire. Polls wire services, conflict
+and defense feeds, regional outlets, and public Telegram channels twice hourly
+via GitHub Actions. Stories are confirmed by a wire service or outlets from
+at least two different leanings, then ranked by kinetic urgency, flashpoint
+relevance, corroboration, and recency before publication. Runs entirely on
+GitHub's infrastructure — you don't manage a VPS, a process, or uptime.
 
 **Coverage** spans Middle East conflict, the Russia–Ukraine war, major
 US and European Union news, the South Caucasus (Armenia, Azerbaijan, and
@@ -254,16 +253,19 @@ repository secret**. Add these three:
 ## 5. That's it — it's already running
 
 The workflow at `.github/workflows/news-bot.yml` runs twice an hour
-automatically once it's on the `main` branch. No further setup. It posts
-up to four stories per run, with at least five minutes between messages.
+automatically once it's on the `main` branch. Each run also watches conflict
+RSS and Telegram sources for 18 minutes, polling every three minutes for
+breaking stories. It posts up to eight stories per run, with at least 90
+seconds between messages.
 If GitHub delays a run, the bot expands its story lookback to retain recent
 eligible news without dumping messages together.
 
 This frequent cadence is affordable because the repo is **public** — public
 repos get unlimited free GitHub Actions minutes. If you ever switch it back
 to private, widen the schedule interval: private repos have a metered
-~2000-minute monthly allowance, and this schedule uses about 1,440 minutes
-per month before setup and processing overhead.
+~2000-minute monthly allowance. An 18-minute watch on each of 48 daily
+scheduled runs can use about 25,920 runner-minutes per 30-day month, before
+the initial batch and setup overhead.
 
 To verify it's working:
 - Go to the **Actions** tab in your repo → you'll see "News Bot Run" firing
@@ -722,9 +724,11 @@ Edit `config.py`:
   treated as the same event (0-1, default 0.55).
 - `CLUSTER_WINDOW_MINUTES` — how far back to look when matching related
   headlines (default 240; delayed runs can expand this to 480).
-- `MAX_POSTS_PER_RUN` — maximum news stories sent per scheduled run (default 4).
+- `MAX_POSTS_PER_RUN` — maximum news stories sent per scheduled run (default 8).
 - `MIN_SECONDS_BETWEEN_POSTS` — pause between separate posts in one run
-  (default 300 seconds).
+  (default 90 seconds).
+- `LIVE_WATCH_MINUTES` — conflict breaking-news watch duration after the first
+  batch (default 18 minutes; polls every three minutes).
 - `MAX_STORY_AGE_MINUTES` — maximum age of a verified story timestamp before
   it is discarded (default 120 minutes, dynamically expanded after delayed
   runs to a maximum of 480 minutes).

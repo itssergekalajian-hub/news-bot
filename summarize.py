@@ -27,8 +27,8 @@ logger = logging.getLogger("news_bot.summarize")
 GOOGLE_API_KEY = os.environ["GOOGLE_API_KEY"]
 GEMINI_ROOT = "https://generativelanguage.googleapis.com/v1beta/models"
 GEMINI_MODELS = (
-    "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
     "gemini-3.6-flash",
 )
 
@@ -49,11 +49,9 @@ IMAGE_REQUEST_HEADERS = {
                   "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
 }
 
-SYSTEM_PROMPT = """You are writing for a fast-moving, well-read Telegram news channel called \
-MidWorld News. You will be given several headlines/posts and source names that a matching \
-system believes report on the same real-world event, pulled from outlets across the political \
-spectrum (left, right, wire services) and from independent/OSINT Telegram accounts and \
-official channels.
+SYSTEM_PROMPT = """You are writing for a fast-moving geopolitical intelligence wire called \
+MidWorld News. You will be given headlines, full Telegram posts, article paragraphs and source \
+names that a matching system believes report on the same real-world event.
 
 When a candidate image is attached, verify it visibly depicts the specific
 story. Reject logos, text-only banners, unrelated advertisements, and generic
@@ -77,12 +75,18 @@ IMPORTANT: Always write your output in English, even if the source headlines \
 are in another language (Arabic, Russian, Persian, etc.) - translate the \
 substance into clear English rather than quoting or leaving any non-English text.
 
-Write a short, punchy Telegram post containing only:
-- One plain-text headline on the first line, leading with the single most important fact.
-- Exactly 2 or 3 concise fact bullets, each on its own line and prefixed with "- ".
-- Make bullets concrete and useful, including verified numbers, places, and names when
-available. Preserve meaningful source disagreements by noting them in a bullet.
-- Every statement must be factual, with no editorializing or judgmental adjectives.
+Write a concise but concrete intelligence brief containing only:
+- One active-voice headline naming who did what, where, and the key toll or target.
+  Prefix major kinetic attacks, assassinations, and war escalations with "🚨 BREAKING — ".
+- 3 or 4 rich, fact-grounded bullets, each on its own line and prefixed with "- ".
+- Bullet 1: what happened, exact places/facilities hit, forces involved, and reported weapons.
+- Bullet 2: confirmed dead/wounded figures, civilian/military distinction, and named targets.
+- Bullet 3: the reported trigger, retaliation chain, broken truce, or strategic objective.
+- Bullet 4 is optional: official response, escalation, closures, troop moves, or market fallout.
+- Include only verified facts and clearly attribute uncertain or single-source claims. Never
+invent casualties, targets, weapons, motives, or numbers. If sources do not report a motive,
+say that it was not reported instead of guessing.
+- Preserve meaningful source disagreements by noting the exact competing claims.
 - Do not add a category badge, emoji, bold markers, source footer, or other formatting;
 the system adds those consistently.
 - If sources meaningfully disagree on facts (not just tone), add one short line noting the \
@@ -105,9 +109,9 @@ to Middle East Spectator, ..."). Do NOT use a separate disclaimer tag, label, or
 "Unverified:" or "Single source:" - simple in-sentence attribution IS the signal to the reader \
 that this is one account's claim, not confirmed by others. Keep it natural and readable, not \
 clinical.
-- No hashtags or clickbait phrasing ("You won't believe...", "Shocking:").
-- Keep the whole post under roughly 600 characters so it reads well whether or not it's attached \
-to an image/video.
+- No hashtags or clickbait phrasing.
+- Keep headline plus bullets at or below 920 characters, so the complete brief fits a Telegram
+  photo caption with source attribution.
 - Output plain text only, exactly as specified. No preamble like "Here is the summary."
 """
 
@@ -184,9 +188,9 @@ def _format_post(result, cluster):
     if not bullets:
         prose = " ".join(bullet_lines)
         bullets = [part.strip() for part in re.split(r"(?<=[.!?])\s+", prose) if part.strip()]
-    bullets = bullets[:3]
-    if len(bullets) < 2:
-        logger.warning("Discarding summary without at least two fact bullets: %s",
+    bullets = bullets[:4]
+    if len(bullets) < 3:
+        logger.warning("Discarding summary without at least three fact bullets: %s",
                        cluster.get("title", "")[:80])
         return None
 
@@ -204,9 +208,31 @@ def _format_post(result, cluster):
     if source:
         source_url = quote(source["link"], safe=":/?&=#%+;,@!$'*-._~")
         source_line = f"\n\n📰 [Source]({source_url})"
-    body = "\n".join(f"• {_escape_markdown(bullet)}" for bullet in bullets)
+    prefix = f"{_category_badge(cluster)}\n*{_escape_markdown(headline)}*"
+    formatted_bullets = []
+    content_budget = min(920, 1000 - len(source_line))
+    current_length = len(prefix) + 2
+    if content_budget < current_length + 30:
+        logger.warning("Discarding summary with oversized source attribution: %s",
+                       cluster.get("title", "")[:80])
+        return None
+    for index, bullet in enumerate(bullets):
+        rendered = f"• {_escape_markdown(bullet)}"
+        separator_length = 1 if formatted_bullets else 0
+        available = content_budget - current_length - separator_length
+        if len(rendered) > available:
+            if index < 3 or available < 12:
+                logger.warning("Discarding overlong summary for: %s",
+                               cluster.get("title", "")[:80])
+                return None
+            break
+        formatted_bullets.append(rendered)
+        current_length += separator_length + len(rendered)
+    if len(formatted_bullets) < 3:
+        return None
+    body = "\n".join(formatted_bullets)
     return (
-        f"{_category_badge(cluster)}\n*{_escape_markdown(headline)}*\n\n"
+        f"{prefix}\n\n"
         f"{body}{source_line}"
     )
 
@@ -269,7 +295,7 @@ def _response_text(data):
     return "\n".join(visible)
 
 
-def _has_two_fact_bullets(result):
+def _has_three_fact_bullets(result):
     lines = result.splitlines()
     if lines and lines[0].strip().upper().startswith("IMAGE_RELEVANT:"):
         if lines[0].strip().upper() != "IMAGE_RELEVANT: YES":
@@ -280,7 +306,7 @@ def _has_two_fact_bullets(result):
     return sum(
         bool(re.match(r"^\s*(?:[-*•]|\d+[.)])\s+\S", line))
         for line in lines
-    ) >= 2
+    ) >= 3
 
 
 def _download_photo(url):
@@ -327,7 +353,7 @@ def _summary_result(cluster, user_content, image=None):
     payload = {
         "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
         "contents": [{"parts": parts}],
-        "generationConfig": {"maxOutputTokens": 400, "temperature": 0.4},
+        "generationConfig": {"maxOutputTokens": 2048, "temperature": 0.4},
     }
 
     try:
@@ -352,12 +378,12 @@ def _summary_result(cluster, user_content, image=None):
                     break
                 first_line = model_result.splitlines()[0].strip().upper()
                 if (first_line == "IMAGE_RELEVANT: NO"
-                        or _has_two_fact_bullets(model_result)):
+                        or _has_three_fact_bullets(model_result)):
                     result = model_result
                     break
                 if attempt == 0:
                     logger.info(
-                        "Gemini model %s returned fewer than two fact bullets "
+                        "Gemini model %s returned fewer than three fact bullets "
                         "for '%s'; retrying",
                         model, cluster["title"][:60],
                     )
@@ -382,9 +408,17 @@ def _summary_result(cluster, user_content, image=None):
 
 def summarize_cluster(cluster, unverified=False):
     lines = []
-    for i, m in enumerate(cluster["members"]):
+    context_source_count = 0
+    for m in cluster["members"]:
         lines.append(f"- [{m['source']}] {m['title']} ({m['link']})")
-        if i < 3:
+        if context_source_count >= 4:
+            continue
+        full_text = (m.get("full_text") or m.get("summary") or "").strip()
+        if full_text:
+            lines.append(f"  Full post: {full_text[:2200]}")
+            context_source_count += 1
+        else:
+            context_source_count += 1
             context = fetch_article_context(
                 m["link"], m.get("publisher_url", ""))
             if context:
